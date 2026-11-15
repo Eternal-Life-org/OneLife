@@ -682,6 +682,7 @@ typedef struct LiveObject {
 
         int facingLeft;
         double lastFlipTime;
+        double lastDanceTime; // cosmetic trigger rate limit, no playback state
         
 
         int pathLength;
@@ -2227,6 +2228,7 @@ typedef enum messageType {
     KILL,
     SAY,
     EMOT,
+    DANCE,
     JUMP,
     DIE,
     GRAVE,
@@ -2312,6 +2314,24 @@ ClientMessage parseMessage( LiveObject *inPlayer, char *inMessage ) {
     m.bugText = NULL;
     m.sequenceNumber = -1;
     
+    if( strncmp( inMessage, "DANCE", 5 ) == 0 &&
+        ( inMessage[5] == ' ' || inMessage[5] == '\0' ) ) {
+        m.type = DANCE;
+        char trailing, number[32];
+        int numRead = sscanf( inMessage, "%99s %31s %c", nameBuffer, number, &trailing );
+        m.i = 0; m.x = m.y = 0;
+        if( numRead != 2 ) m.type = UNKNOWN;
+        else {
+            for( int d=0; number[d] != '\0'; ++d ) {
+                const int digit = number[d] - '0';
+                if( digit < 0 || digit > 9 || m.i > (2147483647 - digit) / 10 ) { m.type = UNKNOWN; break; }
+                m.i = m.i * 10 + digit;
+                }
+            if( m.i <= 0 ) m.type = UNKNOWN;
+            }
+        return m;
+        }
+
     // don't require # terminator here
     
     
@@ -6380,6 +6400,8 @@ static char *getUpdateLineFromRecord(
 
 
 
+static SimpleVector<int> newDancePlayerIDs;
+static SimpleVector<int> newDanceIDs;
 static SimpleVector<int> newEmotPlayerIDs;
 static SimpleVector<int> newEmotIndices;
 // 0 if no ttl specified
@@ -7978,6 +8000,7 @@ int processLoggedInPlayer( char inAllowReconnect,
     
     newObject.facingLeft = 0;
     newObject.lastFlipTime = currentTime;
+    newObject.lastDanceTime = currentTime - 1;
     
     newObject.lastRegionLookTime = 0;
     newObject.playerCrossingCheckTime = 0;
@@ -16982,7 +17005,7 @@ int main() {
                             }
                         }
                     }
-                else if( m.type != SAY && m.type != EMOT &&
+                else if( m.type != SAY && m.type != EMOT && m.type != DANCE &&
                          nextPlayer->waitingForForceResponse ) {
                     // if we're waiting for a FORCE response, ignore
                     // all messages from player except SAY and EMOT
@@ -17005,7 +17028,7 @@ int main() {
                          m.type == MOVE ||
                          m.type == JUMP || 
                          m.type == SAY ||
-                         m.type == EMOT ) {
+                         m.type == EMOT || m.type == DANCE ) {
 
                     if( m.type == MOVE &&
                         m.sequenceNumber != -1 ) {
@@ -21462,6 +21485,14 @@ int main() {
                                 }
                             }
                         }
+                    else if( m.type == DANCE ) {
+                        const double now = Time::getCurrentTime();
+                        if( now - nextPlayer->lastDanceTime >= 0.5 ) {
+                            nextPlayer->lastDanceTime = now;
+                            newDancePlayerIDs.push_back( nextPlayer->id );
+                            newDanceIDs.push_back( m.i );
+                            }
+                        }
                     else if( m.type == EMOT && 
                              ! nextPlayer->emotFrozen ) {
                         // ignore new EMOT requres from player if emot
@@ -23823,6 +23854,19 @@ int main() {
 
 
 
+        char *danceMessage = NULL;
+        if( newDancePlayerIDs.size() > 0 ) {
+            SimpleVector<char> text;
+            text.appendElementString( "DANCE\n" );
+            for( int d=0; d<newDancePlayerIDs.size(); ++d ) {
+                char *line = autoSprintf( "%d %d\n", newDancePlayerIDs.getElementDirect(d), newDanceIDs.getElementDirect(d) );
+                text.appendElementString( line );
+                delete [] line;
+                }
+            text.push_back( '#' );
+            danceMessage = text.getElementString();
+            }
+
         unsigned char *emotMessage = NULL;
         int emotMessageLength = 0;
         
@@ -24754,6 +24798,14 @@ int main() {
                         }
                     }
 
+
+                // A one-shot cosmetic event. Old clients ignore the unknown header.
+                if( danceMessage != NULL && nextPlayer->connected ) {
+                    const int length = strlen( danceMessage );
+                    const int sent = sendPlayerData( nextPlayer, (unsigned char*)danceMessage, length, __func__, __LINE__ );
+                    nextPlayer->gotPartOfThisFrame = true;
+                    if( sent != length ) setPlayerDisconnected( nextPlayer, "Socket write failed", __func__, __LINE__ );
+                    }
 
                 // EVERYONE gets info about emots           
                 if( emotMessage != NULL && nextPlayer->connected ) {
@@ -25854,6 +25906,9 @@ int main() {
         
         newEmotPlayerIDs.deleteAll();
         newEmotIndices.deleteAll();
+        delete [] danceMessage;
+        newDancePlayerIDs.deleteAll();
+        newDanceIDs.deleteAll();
         newEmotTTLs.deleteAll();
         
 
