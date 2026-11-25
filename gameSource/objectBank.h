@@ -571,7 +571,8 @@ int reAddObject( ObjectRecord *inObject,
 
 
 
-// if inID doesn't exist, returns default object, unless inNoDefault is set
+// Negative IDs return NULL. Non-negative missing IDs may use the default
+// object unless inNoDefault is set.
 ObjectRecord *getObject( int inID, char inNoDefault = false );
 
 

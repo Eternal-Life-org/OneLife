@@ -4,6 +4,7 @@
 #include <math.h>
 #include <assert.h>
 #include <float.h>
+#include <limits.h>
 #include <random>
 #include <string>
 
@@ -1368,6 +1369,28 @@ static LiveObject *getLiveObject( int inID ) {
         }
     
     return NULL;
+    }
+
+
+static LiveObject *getAdultHolding( LiveObject *inBabyObject ) {
+    if( inBabyObject == NULL || ! inBabyObject->heldByOther ||
+        inBabyObject->id <= 0 ||
+        inBabyObject->heldByOtherID == inBabyObject->id ) {
+        return NULL;
+        }
+
+    // Check both links before treating a player as the carrier.
+    LiveObject *adult = getLiveObject( inBabyObject->heldByOtherID );
+    if( adult != NULL && adult->holdingID == -inBabyObject->id ) {
+        return adult;
+        }
+    return NULL;
+    }
+
+
+static void clearBabyCarrier( LiveObject *inBabyObject ) {
+    inBabyObject->heldByOther = false;
+    inBabyObject->heldByOtherID = -1;
     }
 
 
@@ -3611,7 +3634,7 @@ static void recomputeHeatMap( LiveObject *inPlayer ) {
 
     // held baby's pos matches parent pos
     if( inPlayer->heldByOther ) {
-        LiveObject *parentObject = getLiveObject( inPlayer->heldByOtherID );
+        LiveObject *parentObject = getAdultHolding( inPlayer );
         
         if( parentObject != NULL ) {
             pos = getPlayerPos( parentObject );
@@ -5672,7 +5695,7 @@ static void makePlayerSay( LiveObject *inPlayer, char *inToSay, bool inPrivate =
     // if held, speech happens where held
     if( inPlayer->heldByOther ) {
         LiveObject *holdingPlayer = 
-            getLiveObject( inPlayer->heldByOtherID );
+            getAdultHolding( inPlayer );
                 
         if( holdingPlayer != NULL ) {
             p.x = holdingPlayer->xd;
@@ -5690,7 +5713,7 @@ static void makePlayerSay( LiveObject *inPlayer, char *inToSay, bool inPrivate =
     
     if( inPlayer->heldByOther ) {    
         LiveObject *holdingPlayer = 
-            getLiveObject( inPlayer->heldByOtherID );
+            getAdultHolding( inPlayer );
                 
         if( holdingPlayer != NULL ) {
             playerPos = getPlayerPos( holdingPlayer );
@@ -5875,6 +5898,58 @@ static int isGraveSwapDest( int inTargetX, int inTargetY,
 
 
 
+static void handleBabyDrop( int inX, int inY, LiveObject *inAdult,
+                            SimpleVector<int> *inPlayerUpdates ) {
+    int heldID = inAdult->holdingID;
+    int babyIndex = heldID < 0 && heldID != INT_MIN ?
+        getLiveObjectIndex( -heldID ) : -1;
+    LiveObject *baby = babyIndex >= 0 ? players.getElement( babyIndex ) : NULL;
+
+    if( baby != NULL && baby != inAdult && baby->heldByOther &&
+        baby->heldByOtherID == inAdult->id ) {
+        int mapID = getMapObject( inX, inY );
+        ObjectRecord *tile = mapID > 0 ? getObject( mapID ) : NULL;
+        char blocked = mapID > 0 && ( tile == NULL || tile->blocksWalking );
+
+        // Babies stay with the carrier if their drop tile is blocked.
+        baby->xd = baby->xs = blocked ? inAdult->xd : inX;
+        baby->yd = baby->ys = blocked ? inAdult->yd : inY;
+        clearBabyCarrier( baby );
+        if( ! blocked ) {
+            // A pickup and drop in one step may be invisible to the client.
+            baby->posForced = true;
+            }
+        if( isFertileAge( inAdult ) ) {
+            baby->foodDecrementETASeconds = Time::getCurrentTime() +
+                computeFoodDecrementTimeSeconds( baby );
+            }
+        if( inPlayerUpdates != NULL ) {
+            inPlayerUpdates->push_back( babyIndex );
+            }
+        }
+    else {
+        // The baby may still be held by a different player. Leave it alone.
+        AppLog::warningF( "Clearing stale baby holding: carrier=%d held=%d",
+                          inAdult->id, heldID );
+        if( inPlayerUpdates != NULL ) {
+            int adultIndex = getLiveObjectIndex( inAdult->id );
+            if( adultIndex >= 0 ) {
+                inPlayerUpdates->push_back( adultIndex );
+                }
+            }
+        }
+
+    inAdult->holdingID = 0;
+    inAdult->holdingEtaDecay = 0;
+    inAdult->heldOriginValid = 0;
+    inAdult->heldOriginX = 0;
+    inAdult->heldOriginY = 0;
+    inAdult->heldTransitionSourceID = -1;
+    inAdult->holdingFlightObject = false;
+    clearPlayerHeldContained( inAdult );
+    }
+
+
 // drops an object held by a player at target x,y location
 // doesn't check for adjacency (so works for thrown drops too)
 // if target spot blocked, will search for empty spot to throw object into
@@ -5883,6 +5958,12 @@ void handleDrop( int inX, int inY, LiveObject *inDroppingPlayer,
                  SimpleVector<int> *inPlayerIndicesToSendUpdatesAbout ) {
     
     int oldHoldingID = inDroppingPlayer->holdingID;
+
+    if( oldHoldingID < 0 ) {
+        handleBabyDrop( inX, inY, inDroppingPlayer,
+                        inPlayerIndicesToSendUpdatesAbout );
+        return;
+        }
     
 
     if( oldHoldingID > 0 &&
@@ -5986,15 +6067,7 @@ void handleDrop( int inX, int inY, LiveObject *inDroppingPlayer,
     int targetY = inY;
 
     int mapID = getMapObject( inX, inY );
-    char mapSpotBlocking = false;
-    if( mapID > 0 ) {
-        mapSpotBlocking = getObject( mapID )->blocksWalking;
-        }
-    
-
-    if( ( inDroppingPlayer->holdingID < 0 && mapSpotBlocking )
-        ||
-        ( inDroppingPlayer->holdingID > 0 && mapID != 0 ) ) {
+    if( inDroppingPlayer->holdingID > 0 && mapID != 0 ) {
         
         // drop spot blocked
         // search for another
@@ -6009,51 +6082,13 @@ void handleDrop( int inX, int inY, LiveObject *inDroppingPlayer,
                                    playerPos.x, playerPos.y,
                                    &spot );
         
-        int foundX = spot.x;
-        int foundY = spot.y;
-
-
-
-        if( found && inDroppingPlayer->holdingID > 0 ) {
-            targetX = foundX;
-            targetY = foundY;
+        if( found ) {
+            targetX = spot.x;
+            targetY = spot.y;
             }
         else {
             // no place to drop it, it disappears
 
-            // OR we're holding a baby,
-            // then just put the baby where we are
-            // (don't ever throw babies, that's weird and exploitable)
-            if( inDroppingPlayer->holdingID < 0 ) {
-                int babyID = - inDroppingPlayer->holdingID;
-                
-                LiveObject *babyO = getLiveObject( babyID );
-                
-                if( babyO != NULL ) {
-                    babyO->xd = inDroppingPlayer->xd;
-                    babyO->xs = inDroppingPlayer->xd;
-                    
-                    babyO->yd = inDroppingPlayer->yd;
-                    babyO->ys = inDroppingPlayer->yd;
-
-                    babyO->heldByOther = false;
-
-                    if( isFertileAge( inDroppingPlayer ) ) {    
-                        // reset food decrement time
-                        babyO->foodDecrementETASeconds =
-                            Time::getCurrentTime() +
-                            computeFoodDecrementTimeSeconds( babyO );
-                        }
-                    
-                    if( inPlayerIndicesToSendUpdatesAbout != NULL ) {    
-                        inPlayerIndicesToSendUpdatesAbout->push_back( 
-                            getLiveObjectIndex( babyID ) );
-                        }
-                    
-                    }
-                
-                }
-            
             inDroppingPlayer->holdingID = 0;
             inDroppingPlayer->holdingEtaDecay = 0;
             inDroppingPlayer->heldOriginValid = 0;
@@ -6068,53 +6103,6 @@ void handleDrop( int inX, int inY, LiveObject *inDroppingPlayer,
             }            
         }
     
-    
-    if( inDroppingPlayer->holdingID < 0 ) {
-        // dropping a baby
-        
-        int babyID = - inDroppingPlayer->holdingID;
-                
-        LiveObject *babyO = getLiveObject( babyID );
-        
-        if( babyO != NULL ) {
-            babyO->xd = targetX;
-            babyO->xs = targetX;
-                    
-            babyO->yd = targetY;
-            babyO->ys = targetY;
-            
-            babyO->heldByOther = false;
-            
-            // force baby pos
-            // baby can wriggle out of arms in same server step that it was
-            // picked up.  In that case, the clients will never get the
-            // message that the baby was picked up.  The baby client could
-            // be in the middle of a client-side move, and we need to force
-            // them back to their true position.
-            babyO->posForced = true;
-            
-            if( isFertileAge( inDroppingPlayer ) ) {    
-                // reset food decrement time
-                babyO->foodDecrementETASeconds =
-                    Time::getCurrentTime() +
-                    computeFoodDecrementTimeSeconds( babyO );
-                }
-
-            if( inPlayerIndicesToSendUpdatesAbout != NULL ) {
-                inPlayerIndicesToSendUpdatesAbout->push_back( 
-                    getLiveObjectIndex( babyID ) );
-                }
-            }
-        
-        inDroppingPlayer->holdingID = 0;
-        inDroppingPlayer->holdingEtaDecay = 0;
-        inDroppingPlayer->heldOriginValid = 0;
-        inDroppingPlayer->heldOriginX = 0;
-        inDroppingPlayer->heldOriginY = 0;
-        inDroppingPlayer->heldTransitionSourceID = -1;
-        
-        return;
-        }
     
     setResponsiblePlayer( inDroppingPlayer->id );
     
@@ -6173,62 +6161,38 @@ void handleDrop( int inX, int inY, LiveObject *inDroppingPlayer,
 
 
 
-LiveObject *getAdultHolding( LiveObject *inBabyObject ) {
-    int numLive = players.size();
-    
-    for( int j=0; j<numLive; j++ ) {
-        LiveObject *adultO = players.getElement( j );
+static void handleForcedBabyDrop( LiveObject *inBabyObject,
+                                  SimpleVector<int> *inPlayerUpdates ) {
+    if( inBabyObject == NULL || ! inBabyObject->heldByOther ) {
+        return;
+        }
 
-        if( - adultO->holdingID == inBabyObject->id ) {
-            return adultO;
+    LiveObject *adult = getAdultHolding( inBabyObject );
+    if( adult != NULL ) {
+        GridPos dropPos = getPlayerPos( adult );
+        handleBabyDrop( dropPos.x, dropPos.y, adult, inPlayerUpdates );
+        }
+    else {
+        AppLog::warningF( "Clearing stale baby carrier: baby=%d carrier=%d",
+                          inBabyObject->id, inBabyObject->heldByOtherID );
+        clearBabyCarrier( inBabyObject );
+        inBabyObject->posForced = true;
+        if( inPlayerUpdates != NULL ) {
+            int babyIndex = getLiveObjectIndex( inBabyObject->id );
+            if( babyIndex >= 0 ) {
+                inPlayerUpdates->push_back( babyIndex );
+                }
             }
         }
-    return NULL;
     }
 
 
-
-void handleForcedBabyDrop( 
-    LiveObject *inBabyObject,
-    SimpleVector<int> *inPlayerIndicesToSendUpdatesAbout ) {
-    
-    int numLive = players.size();
-    
-    for( int j=0; j<numLive; j++ ) {
-        LiveObject *adultO = players.getElement( j );
-
-        if( - adultO->holdingID == inBabyObject->id ) {
-
-            // don't need to send update about this adult's
-            // holding status.
-            // the update sent about the baby will inform clients
-            // that the baby is no longer held by this adult
-            //inPlayerIndicesToSendUpdatesAbout->push_back( j );
-            
-            GridPos dropPos;
-            
-            if( adultO->xd == 
-                adultO->xs &&
-                adultO->yd ==
-                adultO->ys ) {
-                
-                dropPos.x = adultO->xd;
-                dropPos.y = adultO->yd;
-                }
-            else {
-                dropPos = 
-                    computePartialMoveSpot( adultO );
-                }
-            
-            
-            handleDrop( 
-                dropPos.x, dropPos.y, 
-                adultO,
-                inPlayerIndicesToSendUpdatesAbout );
-
-            
-            break;
-            }
+static void releasePlayerCarryOnDeath( LiveObject *inPlayer,
+                                      SimpleVector<int> *inPlayerUpdates ) {
+    handleForcedBabyDrop( inPlayer, inPlayerUpdates );
+    if( inPlayer->holdingID < 0 ) {
+        GridPos dropPos = getPlayerPos( inPlayer );
+        handleBabyDrop( dropPos.x, dropPos.y, inPlayer, inPlayerUpdates );
         }
     }
 
@@ -7474,14 +7438,16 @@ int processLoggedInPlayer( char inAllowReconnect,
                 // new location
                 
                 LiveObject *holdingPlayer = 
-                    getLiveObject( o->heldByOtherID );
+                    getAdultHolding( o );
                 
                 if( holdingPlayer != NULL ) {
-                    o->xd = holdingPlayer->xd;
-                    o->yd = holdingPlayer->yd;
-                    
-                    o->xs = holdingPlayer->xs;
-                    o->ys = holdingPlayer->ys;
+                    // The baby does not have the carrier's movement path.
+                    GridPos pos = getPlayerPos( holdingPlayer );
+                    o->xd = o->xs = pos.x;
+                    o->yd = o->ys = pos.y;
+                    }
+                else {
+                    handleForcedBabyDrop( o, NULL );
                     }
                 }
             
@@ -7694,7 +7660,7 @@ int processLoggedInPlayer( char inAllowReconnect,
     newObject.lastSayTimeSeconds = Time::getCurrentTime();
     
 
-    newObject.heldByOther = false;
+    clearBabyCarrier( &newObject );
     newObject.everHeldByParent = false;
     
 
@@ -9028,6 +8994,7 @@ static int processLiveViewSpectator( Socket *inSock,
     newObject.vogMode = true;
     newObject.liveViewMode = true;
     newObject.spectator = true;
+    clearBabyCarrier( &newObject );
     newObject.liveViewTargetID = target->id;
     newObject.connected = true;
     newObject.error = false;
@@ -13345,6 +13312,35 @@ int constant_time_strcmp(const char *s1, const char *s2) {
     }
 
 
+static const ObjectRecord *getDeadlyCrossingObject( GridPos inPos,
+                                                    char inRiding,
+                                                    int *outID,
+                                                    GridPos *outPos ) {
+    int objectID = getMapObject( inPos.x, inPos.y );
+    const ObjectRecord *object = objectID > 0 ? getObject( objectID, true ) : NULL;
+
+    if( object != NULL && object->permanent && object->deadlyDistance > 0 ) {
+        *outID = objectID;
+        *outPos = inPos;
+        return object;
+        }
+
+    if( ! inRiding ) {
+        GridPos dest;
+        if( getDeadlyMovingMapObject( inPos.x, inPos.y, &dest.x, &dest.y ) != 0 ) {
+            objectID = getMapObject( dest.x, dest.y );
+            object = objectID > 0 ? getObject( objectID, true ) : NULL;
+            if( object != NULL && object->permanent && object->deadlyDistance > 0 ) {
+                *outID = objectID;
+                *outPos = dest;
+                return object;
+                }
+            }
+        }
+    return NULL;
+    }
+
+
 int main() {
 
     if( checkReadOnly() ) {
@@ -15667,86 +15663,23 @@ int main() {
                     curPos = computePartialMoveSpot( nextPlayer );
                     }
             
-                int curOverID = getMapObject( curPos.x, curPos.y );
-                
-                char riding = false;
-                
-                if( nextPlayer->holdingID > 0 && 
-                    getObject( nextPlayer->holdingID )->rideable ) {
-                    riding = true;
-                    }
-
-
-                GridPos deadlyDestPos = curPos;
-
-                if( ! riding ) {
-                    // check if player is standing on
-                    // a non-deadly object OR on nothing
-                    // if so, moving deadly objects might still be able
-                    // to get them
-                    ObjectRecord *curOverObj = NULL;
-                    
-                    if( curOverID > 0 ) {
-                        curOverObj = getObject( curOverID );
-                        }
-                    
-                    if( curOverObj == NULL ||
-                        ! curOverObj->permanent ||
-                        curOverObj->deadlyDistance == 0 ) {
-                        
-                        int movingDestX, movingDestY;
-                        
-                        int curMovingID =
-                            getDeadlyMovingMapObject( 
-                                curPos.x, curPos.y,
-                                &movingDestX, &movingDestY );
-                        
-                        if( curMovingID != 0 ) {
-                            
-                            // make sure that dest object hasn't changed
-                            // since moving record was created
-                            // (if a bear is shot mid-move, for example,
-                            //  the movement record will still show the unshot
-                            //  bear)
-                            curMovingID = getMapObject( movingDestX,
-                                                        movingDestY );
-                            
-                            ObjectRecord *movingObj = getObject( curMovingID );
-                            if( movingObj->permanent &&
-                                movingObj->deadlyDistance > 0 ) {
-                                curOverID = curMovingID;
-                                
-                                deadlyDestPos.x = movingDestX;
-                                deadlyDestPos.y = movingDestY;
-                                }
-                            }
-                        }
-                    }
-                    
-
+                const ObjectRecord *heldObject = nextPlayer->holdingID > 0 ?
+                    getObject( nextPlayer->holdingID ) : NULL;
+                char riding = heldObject != NULL && heldObject->rideable;
+                int curOverID;
+                GridPos deadlyDestPos;
+                const ObjectRecord *curOverObj = getDeadlyCrossingObject(
+                    curPos, riding, &curOverID, &deadlyDestPos );
 
                 if( ! nextPlayer->heldByOther &&
                     ! nextPlayer->vogMode &&
-                    curOverID != 0 && 
+                    curOverObj != NULL &&
                     ! isMapObjectInTransit( curPos.x, curPos.y ) &&
                     ! wasRecentlyDeadly( curPos ) ) {
-                
-                    ObjectRecord *curOverObj = getObject( curOverID );
-                
-
-                    if( !riding &&
-                        curOverObj->permanent && 
-                        curOverObj->deadlyDistance > 0 ) {
+                    if( ! riding ) {
                     
-                        char wasSick = false;
-                                        
-                        if( nextPlayer->holdingID > 0 &&
-                            strstr(
-                                getObject( nextPlayer->holdingID )->
-                                description,
-                                "sick" ) != NULL ) {
-                            wasSick = true;
-                            }
+                        char wasSick = heldObject != NULL &&
+                            strstr( heldObject->description, "sick" ) != NULL;
 
 
                         addDeadlyMapSpot( curPos );
@@ -15870,9 +15803,7 @@ int main() {
                                 }
                             }
                         }
-                    else if( riding && 
-                             curOverObj->permanent && 
-                             curOverObj->deadlyDistance > 0 ) {
+                    else {
                         // rode over something deadly
                         // see if it affects what we're riding
 
@@ -16628,12 +16559,7 @@ int main() {
                                 stringDuplicate( nextPlayer->email );
                             }
                         
-                        int holdingAdultID = nextPlayer->heldByOtherID;
-
-                        LiveObject *adult = NULL;
-                        if( nextPlayer->heldByOther ) {
-                            adult = getLiveObject( holdingAdultID );
-                            }
+                        LiveObject *adult = getAdultHolding( nextPlayer );
 
                         int babyBonesID = 
                             SettingsManager::getIntSetting( 
@@ -16681,7 +16607,7 @@ int main() {
                                     
                                     
                                     playerIndicesToSendUpdatesAbout.push_back(
-                                        getLiveObjectIndex( holdingAdultID ) );
+                                        getLiveObjectIndex( adult->id ) );
                                     
                                     // what if baby wearing clothes?
                                     for( int c=0; 
@@ -16746,7 +16672,7 @@ int main() {
                                     adult->heldTransitionSourceID = 
                                         nextPlayer->displayID;
                                     
-                                    nextPlayer->heldByOther = false;
+                                    clearBabyCarrier( nextPlayer );
                                     }
                                 }
                             }
@@ -17038,25 +16964,18 @@ int main() {
                     if( ( m.type == MOVE || m.type == JUMP ) && 
                         nextPlayer->heldByOther ) {
                         
-                        // only JUMP actually makes them jump out
-                        if( m.type == JUMP ) {
-                            // baby wiggling out of parent's arms
-                            
-                            // block them from wiggling from their own 
-                            // mother's arms if they are under 1
-                            
-                            if( computeAge( nextPlayer ) >= 1  ||
-                                nextPlayer->heldByOtherID != 
-                                nextPlayer->parentID ) {
-                                
-                                handleForcedBabyDrop( 
-                                    nextPlayer,
-                                    &playerIndicesToSendUpdatesAbout );
-                                }
+                        // A baby under 1 cannot jump out of its parent's arms.
+                        // Repair an orphaned link even on a regular move so
+                        // it cannot keep a free baby stuck in place.
+                        if( ( m.type == JUMP &&
+                              ( computeAge( nextPlayer ) >= 1 ||
+                                nextPlayer->heldByOtherID !=
+                                nextPlayer->parentID ) ) ||
+                            getAdultHolding( nextPlayer ) == NULL ) {
+                            handleForcedBabyDrop(
+                                nextPlayer,
+                                &playerIndicesToSendUpdatesAbout );
                             }
-                        
-                        // ignore their move requests while
-                        // in-arms, until they JUMP out
                         }
                     else if( m.type == MOVE && nextPlayer->holdingID > 0 &&
                              getObject( nextPlayer->holdingID )->
@@ -20878,35 +20797,19 @@ int main() {
                         // know that action is over)
                         playerIndicesToSendUpdatesAbout.push_back( i );
 
-                        char canDrop = true;
-                        
-                        if( nextPlayer->holdingID > 0 &&
-                            getObject( nextPlayer->holdingID )->permanent ) {
-                            canDrop = false;
-                            }
-                            
                         int target = getMapObject( m.x, m.y );
-                        
-                        if( nextPlayer->holdingID > 0 &&
-                            getObject( nextPlayer->holdingID )->useDistance == 0 &&
-                            ( m.x != nextPlayer->xd ||
-                              m.y != nextPlayer->yd ) ) {
-                            // trying to drop a 0-useDistance object
-                            // while not standing on
-                            // the exact same tile, blocked
-                            canDrop = false;
-                            }
+                        ObjectRecord *tile = target > 0 ?
+                            getObject( target ) : NULL;
+                        ObjectRecord *held = nextPlayer->holdingID > 0 ?
+                            getObject( nextPlayer->holdingID ) : NULL;
 
-                        char *sh = "";
-                        char *st = "";
-                        if (nextPlayer->holdingID > 0) {
-                            ObjectRecord *o = getObject(nextPlayer->holdingID);
-                            sh = o->description;
-                        }
-                        if (target > 0) {
-                            ObjectRecord *o = getObject(target);
-                            st = o->description;
-                        }
+                        char canDrop = held != NULL && ! held->permanent &&
+                            ( held->useDistance != 0 ||
+                              ( m.x == nextPlayer->xd &&
+                                m.y == nextPlayer->yd ) );
+
+                        const char *sh = held != NULL ? held->description : "";
+                        const char *st = tile != NULL ? tile->description : "";
                         AppLog::infoF( "modLog id:%d account:%s %d %d DROP x:%d y:%d h:%s(%d) t:%s(%d)",
                             nextPlayer->id,
                             nextPlayer->email,
@@ -20920,9 +20823,9 @@ int main() {
                             target
                             );
                         
-                        char accessBlocked = 
-                            isAccessBlocked( nextPlayer, 
-                                             m.x, m.y, target );
+                        char accessBlocked = ( target > 0 && tile == NULL ) ||
+                            ( nextPlayer->holdingID > 0 && held == NULL ) ||
+                            isAccessBlocked( nextPlayer, m.x, m.y, target );
                         
                         
                         if( ! accessBlocked )
@@ -20948,12 +20851,9 @@ int main() {
                                 
                                 if( nextPlayer->holdingID < 0 ) {
                                     // baby drop
-                                    int target = getMapObject( m.x, m.y );
-                                    
-                                    if( target == 0 // nothing here
-                                        ||
-                                        ! getObject( target )->
-                                            blocksWalking ) {
+                                    if( target == 0 ||
+                                        ( tile != NULL &&
+                                          ! tile->blocksWalking ) ) {
                                         handleDrop( 
                                             m.x, m.y, nextPlayer,
                                             &playerIndicesToSendUpdatesAbout );
@@ -21826,18 +21726,8 @@ int main() {
                 
                 removePlayerLanguageMaps( nextPlayer->id );
                 
-                if( nextPlayer->heldByOther ) {
-                    
-                    handleForcedBabyDrop( nextPlayer,
-                                          &playerIndicesToSendUpdatesAbout );
-                    }                
-                else if( nextPlayer->holdingID < 0 ) {
-                    LiveObject *babyO = 
-                        getLiveObject( - nextPlayer->holdingID );
-                    
-                    handleForcedBabyDrop( babyO,
-                                          &playerIndicesToSendUpdatesAbout );
-                    }
+                releasePlayerCarryOnDeath( nextPlayer,
+                                           &playerIndicesToSendUpdatesAbout );
                 
 
                 newDeleteUpdates.push_back( 
@@ -23250,6 +23140,10 @@ int main() {
             for( int i=0; i<playerIndicesToSendUpdatesAbout.size(); i++ ) {
                 LiveObject *nextPlayer = players.getElement( 
                     playerIndicesToSendUpdatesAbout.getElementDirect( i ) );
+
+                if( nextPlayer == NULL ) {
+                    continue;
+                    }
                 
                 char *playerString = autoSprintf( "%d, ", nextPlayer->id );
                 updateList.appendElementString( playerString );
@@ -23483,7 +23377,7 @@ int main() {
             LiveObject *nextPlayer = players.getElement( 
                 playerIndicesToSendUpdatesAbout.getElementDirect( i ) );
 
-            if( nextPlayer->updateSent ) {
+            if( nextPlayer == NULL || nextPlayer->updateSent ) {
                 continue;
                 }
             
@@ -23621,7 +23515,7 @@ int main() {
                 LiveObject *nextPlayer = players.getElement( 
                     playerIndicesToSendLineageAbout.getElementDirect( i ) );
 
-                if( nextPlayer->error ) {
+                if( nextPlayer == NULL || nextPlayer->error ) {
                     continue;
                     }
                 getLineageLineForPlayer( nextPlayer, &linWorking );
@@ -23665,7 +23559,7 @@ int main() {
                 LiveObject *nextPlayer = players.getElement( 
                     playerIndicesToSendCursesAbout.getElementDirect( i ) );
 
-                if( nextPlayer->error ) {
+                if( nextPlayer == NULL || nextPlayer->error ) {
                     continue;
                     }
 
@@ -23714,7 +23608,7 @@ int main() {
                 LiveObject *nextPlayer = players.getElement( 
                     playerIndicesToSendNamesAbout.getElementDirect( i ) );
 
-                if( nextPlayer->error ) {
+                if( nextPlayer == NULL || nextPlayer->error ) {
                     continue;
                     }
 
@@ -23761,7 +23655,7 @@ int main() {
                 LiveObject *nextPlayer = players.getElement( 
                     playerIndicesToSendDyingAbout.getElementDirect( i ) );
 
-                if( nextPlayer->error ) {
+                if( nextPlayer == NULL || nextPlayer->error ) {
                     continue;
                     }
                 
@@ -23818,7 +23712,7 @@ int main() {
                 LiveObject *nextPlayer = players.getElement( 
                     playerIndicesToSendHealingAbout.getElementDirect( i ) );
 
-                if( nextPlayer->error ) {
+                if( nextPlayer == NULL || nextPlayer->error ) {
                     continue;
                     }
 
@@ -24564,7 +24458,7 @@ int main() {
                 int chunkDimensionY = chunkDimensionX - 2;
                 if( nextPlayer->heldByOther ) {
                     LiveObject *holdingPlayer =
-                        getLiveObject( nextPlayer->heldByOtherID );
+                        getAdultHolding( nextPlayer );
 
                     if( holdingPlayer != NULL ) {
                         playerXD = holdingPlayer->xd;

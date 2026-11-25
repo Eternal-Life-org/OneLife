@@ -3204,18 +3204,16 @@ void resaveAll() {
 ObjectRecord *getObject( int inID, char inNoDefault ) {
     inID = extractObjectID( inID );
     
-    if( inID < mapSize ) {
-        if( idMap[inID] != NULL ) {
-            return idMap[inID];
+    if( (unsigned int)inID < (unsigned int)mapSize ) {
+        ObjectRecord *object = idMap[inID];
+        if( object != NULL ) {
+            return object;
             }
         }
 
-    if( ! inNoDefault && defaultObjectID != -1 ) {
-        if( defaultObjectID < mapSize ) {
-            if( idMap[ defaultObjectID ] != NULL ) {
-                return idMap[ defaultObjectID ];
-                }
-            }
+    if( ! inNoDefault && inID >= 0 &&
+        (unsigned int)defaultObjectID < (unsigned int)mapSize ) {
+        return idMap[ defaultObjectID ];
         }
     
     return NULL;
