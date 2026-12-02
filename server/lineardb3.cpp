@@ -2,6 +2,7 @@
 
 #include "lineardb3.h"
 
+#include <stddef.h>
 #include <string.h>
 #include <stdlib.h>
 #include <math.h>
@@ -14,8 +15,6 @@
 
 
 // shorten names for internal code
-#define FingerprintBucket LINEARDB3_FingerprintBucket
-#define BucketPage LINEARDB3_BucketPage
 #define PageManager LINEARDB3_PageManager
 
 #define BUCKETS_PER_PAGE LINEARDB3_BUCKETS_PER_PAGE
@@ -24,10 +23,25 @@
 
 
 static double maxLoadForOpenCalls = 0.5;
+static char compactIndexForOpenCalls = true;
+
+static const uint32_t fullBucketSizeBytes = sizeof( LINEARDB3_FingerprintBucket );
+
+static const uint32_t bucketOverflowOffset =
+    offsetof( LINEARDB3_FingerprintBucket, overflowIndex );
+static const uint32_t bucketFileIndexOffset =
+    offsetof( LINEARDB3_FingerprintBucket, fileIndex );
+static const uint32_t bucketFingerprintOffset =
+    offsetof( LINEARDB3_FingerprintBucket, fingerprints );
 
 
 void LINEARDB3_setMaxLoad( double inMaxLoad ) {
     maxLoadForOpenCalls = inMaxLoad;
+    }
+
+
+void LINEARDB3_setCompactIndex( char inCompactIndex ) {
+    compactIndexForOpenCalls = inCompactIndex != 0;
     }
 
 
@@ -106,29 +120,17 @@ static uint16_t shortHash( const void *inB, unsigned int inLen ) {
 
 
 
-// prototypes for page manager
-// listed separately for readability
-
-static void initPageManager( PageManager *inPM, uint32_t inNumStartingBuckets );
-
-
-static void freePageManager( PageManager *inPM );
-
-
-//  returns pointer to newly created bucket
-static FingerprintBucket *addBucket( PageManager *inPM );
-
 // no bounds checking
-static FingerprintBucket *getBucket( PageManager *inPM, 
-                                     uint32_t inBucketIndex );
+static unsigned char *getBucket( PageManager *inPM,
+                                uint32_t inBucketIndex );
 
-// always skips bucket at index 0
-// assuming that this call is used for overflowBuckets only, where
-// index 0 is used to mark buckets with no further overflow
-static uint32_t getFirstEmptyBucketIndex( PageManager *inPM );
+static uint32_t getBucketFileIndex( const unsigned char *inBucket,
+                                    int inRecordIndex );
 
 
-static void markBucketEmpty( PageManager *inPM, uint32_t inBucketIndex );
+static unsigned char *newBucketPage( const PageManager *inPM ) {
+    return new unsigned char[ BUCKETS_PER_PAGE * inPM->bucketSizeBytes ]();
+    }
 
 
 
@@ -136,22 +138,22 @@ static void markBucketEmpty( PageManager *inPM, uint32_t inBucketIndex );
 
 
 static void initPageManager( PageManager *inPM, 
-                             uint32_t inNumStartingBuckets ) {
+                             uint32_t inNumStartingBuckets,
+                             uint8_t inCompactFingerprintBytes ) {
     inPM->numPages = 1 + inNumStartingBuckets / BUCKETS_PER_PAGE;
+
+    inPM->bucketSizeBytes = fullBucketSizeBytes;
+    if( inCompactFingerprintBytes > 0 ) {
+        inPM->bucketSizeBytes = bucketFingerprintOffset +
+            inCompactFingerprintBytes * LINEARDB3_RECORDS_PER_BUCKET;
+        }
 
     inPM->pageAreaSize = 2 * inPM->numPages;
     
-    inPM->pages = new BucketPage*[ inPM->pageAreaSize ];
-    
-    for( uint32_t i=0; i<inPM->pageAreaSize; i++ ) {
-        inPM->pages[i] = NULL;
-        }
-    
+    inPM->pages = new unsigned char*[ inPM->pageAreaSize ]();
     
     for( uint32_t i=0; i<inPM->numPages; i++ ) {
-        inPM->pages[i] = new BucketPage;
-        
-        memset( inPM->pages[i], 0, sizeof( BucketPage ) );
+        inPM->pages[i] = newBucketPage( inPM );
         }
     
     inPM->numBuckets = inNumStartingBuckets;
@@ -163,19 +165,20 @@ static void initPageManager( PageManager *inPM,
 
 static void freePageManager( PageManager *inPM ) {
     for( uint32_t i=0; i<inPM->numPages; i++ ) {
-        delete inPM->pages[i];
+        delete [] inPM->pages[i];
         }
     delete [] inPM->pages;
 
     inPM->pageAreaSize = 0;
     inPM->numPages = 0;
     inPM->numBuckets = 0;
+    inPM->bucketSizeBytes = 0;
     }
 
 
 
-static FingerprintBucket *addBucket( PageManager *inPM ) {
-    if( inPM->numPages * BUCKETS_PER_PAGE == inPM->numBuckets ) {
+static unsigned char *addBucket( PageManager *inPM ) {
+    if( inPM->numBuckets / BUCKETS_PER_PAGE == inPM->numPages ) {
         // need to allocate a new page
 
         // first make sure there's room    
@@ -185,36 +188,29 @@ static FingerprintBucket *addBucket( PageManager *inPM ) {
             
             uint32_t oldSize = inPM->pageAreaSize;
             
-            BucketPage **oldArea = inPM->pages;
+            unsigned char **oldArea = inPM->pages;
             
             
             // double it
             inPM->pageAreaSize = 2 * oldSize;
             
-            inPM->pages = new BucketPage*[ inPM->pageAreaSize ];
+            inPM->pages = new unsigned char*[ inPM->pageAreaSize ]();
             
-            // NULL just the new slots
-            for( uint32_t i=oldSize; i<inPM->pageAreaSize; i++ ) {
-                inPM->pages[i] = NULL;
-                }
-            
-            memcpy( inPM->pages, oldArea, oldSize * sizeof( BucketPage* ) );
+            memcpy( inPM->pages, oldArea, oldSize * sizeof( *oldArea ) );
             
             delete [] oldArea;
             }
         
         // stick new page at end
 
-        inPM->pages[ inPM->numPages ] = new BucketPage;
-        
-        memset( inPM->pages[ inPM->numPages ], 0, sizeof( BucketPage ) );
+        inPM->pages[ inPM->numPages ] = newBucketPage( inPM );
         
         inPM->numPages++;
         }
 
 
     // room exists, return the empty bucket at end
-    FingerprintBucket *newBucket = getBucket( inPM, inPM->numBuckets );
+    unsigned char *newBucket = getBucket( inPM, inPM->numBuckets );
     
     inPM->numBuckets++;
     
@@ -223,12 +219,13 @@ static FingerprintBucket *addBucket( PageManager *inPM ) {
 
 
 
-static FingerprintBucket *getBucket( PageManager *inPM, 
-                                     uint32_t inBucketIndex ) {
+static unsigned char *getBucket( PageManager *inPM,
+                                 uint32_t inBucketIndex ) {
     uint32_t pageNumber = inBucketIndex / BUCKETS_PER_PAGE;
     uint32_t bucketNumber = inBucketIndex % BUCKETS_PER_PAGE;
     
-    return &( inPM->pages[ pageNumber ]->buckets[ bucketNumber ] );
+    return inPM->pages[ pageNumber ] +
+        bucketNumber * inPM->bucketSizeBytes;
     }
 
 
@@ -242,11 +239,14 @@ static uint32_t getFirstEmptyBucketIndex( PageManager *inPM ) {
 
     for( uint32_t p=firstPage; p<inPM->numPages; p++ ) {
         
-        BucketPage *page = inPM->pages[p];
+        unsigned char *page = inPM->pages[p];
 
         for( int b=firstBucket; b<BUCKETS_PER_PAGE; b++ ) {
             
-            if( page->buckets[b].fingerprints[0] == 0 ) {
+            unsigned char *bucket = page +
+                b * inPM->bucketSizeBytes;
+
+            if( getBucketFileIndex( bucket, 0 ) == 0 ) {
                 uint32_t index = p * BUCKETS_PER_PAGE + b; 
                 
                 if( index >= inPM->numBuckets ) {
@@ -288,6 +288,74 @@ static void markBucketEmpty( PageManager *inPM, uint32_t inBucketIndex ) {
     if( inBucketIndex < inPM->firstEmptyBucket ) {
         inPM->firstEmptyBucket = inBucketIndex;
         }
+    }
+
+
+static uint32_t getBucketFingerprint( uint8_t inCompactBytes,
+                                      const unsigned char *inBucket,
+                                      int inRecordIndex ) {
+    const unsigned char *fingerprints = inBucket + bucketFingerprintOffset;
+    if( inCompactBytes == 1 ) {
+        return fingerprints[inRecordIndex];
+        }
+    if( inCompactBytes == 2 ) {
+        uint16_t result;
+        memcpy( &result, fingerprints + 2 * inRecordIndex, sizeof( result ) );
+        return result;
+        }
+    uint32_t result;
+    memcpy( &result, fingerprints + 4 * inRecordIndex, sizeof( result ) );
+    return result;
+    }
+
+
+static uint32_t getBucketFileIndex( const unsigned char *inBucket,
+                                    int inRecordIndex ) {
+    uint32_t result;
+    memcpy( &result, inBucket + bucketFileIndexOffset +
+            4 * inRecordIndex, sizeof( result ) );
+    return result;
+    }
+
+
+static void setBucketFingerprint( uint8_t inCompactBytes,
+                                  unsigned char *inBucket,
+                                  int inRecordIndex,
+                                  uint32_t inFingerprint ) {
+    unsigned char *fingerprints = inBucket + bucketFingerprintOffset;
+    if( inCompactBytes == 1 ) {
+        fingerprints[inRecordIndex] = (uint8_t)inFingerprint;
+        }
+    else if( inCompactBytes == 2 ) {
+        uint16_t value = (uint16_t)inFingerprint;
+        memcpy( fingerprints + 2 * inRecordIndex, &value, sizeof( value ) );
+        }
+    else {
+        memcpy( fingerprints + 4 * inRecordIndex, &inFingerprint,
+                sizeof( inFingerprint ) );
+        }
+    }
+
+
+static void setBucketFileIndex( unsigned char *inBucket,
+                                int inRecordIndex,
+                                uint32_t inFileIndex ) {
+    memcpy( inBucket + bucketFileIndexOffset + 4 * inRecordIndex,
+            &inFileIndex, sizeof( inFileIndex ) );
+    }
+
+
+static uint32_t getBucketOverflowIndex( const unsigned char *inBucket ) {
+    uint32_t result;
+    memcpy( &result, inBucket + bucketOverflowOffset, sizeof( result ) );
+    return result;
+    }
+
+
+static void setBucketOverflowIndex( unsigned char *inBucket,
+                                    uint32_t inOverflowIndex ) {
+    memcpy( inBucket + bucketOverflowOffset, &inOverflowIndex,
+            sizeof( inOverflowIndex ) );
     }
 
 
@@ -382,15 +450,31 @@ static void recomputeFingerprintMod( LINEARDB3 *inDB ) {
     }
 
 
+static void chooseCompactLayout( LINEARDB3 *inDB ) {
+    inDB->compactBaseTableSize = inDB->hashTableSizeA;
+    inDB->compactSplitBit = 1;
+    inDB->compactFingerprintBytes = 0;
+
+    uint32_t quotientRange = inDB->fingerprintMod / inDB->compactBaseTableSize;
+    if( compactIndexForOpenCalls ) {
+        if( quotientRange <= 256 ) {
+            inDB->compactFingerprintBytes = 1;
+            }
+        else if( quotientRange <= 65536 ) {
+            inDB->compactFingerprintBytes = 2;
+            }
+        }
+    }
+
+
 
 
 uint32_t LINEARDB3_getPerfectTableSize( double inMaxLoad, 
                                         uint32_t inNumRecords ) {
     
-    uint32_t minTableRecords = (uint32_t)ceil( inNumRecords / inMaxLoad );
-        
-    uint32_t minTableBuckets =(uint32_t)ceil( (double)minTableRecords / 
-                                              (double)RECORDS_PER_BUCKET );
+    double buckets = ceil( inNumRecords / ( inMaxLoad * RECORDS_PER_BUCKET ) );
+    uint32_t minTableBuckets = buckets >= UINT32_MAX ?
+        UINT32_MAX : (uint32_t)buckets;
 
     // even if file contains no inserted records
     // use 2 buckets minimum
@@ -405,7 +489,7 @@ uint32_t LINEARDB3_getPerfectTableSize( double inMaxLoad,
 // if inIgnoreDataFile (which only applies if inPut is true), we completely
 // ignore the data file and don't touch it, updating the RAM hash table only,
 // and assuming all unique values on collision
-int LINEARDB3_getOrPut( LINEARDB3 *inDB, const void *inKey, void *inOutValue,
+static int LINEARDB3_getOrPut( LINEARDB3 *inDB, const void *inKey, void *inOutValue,
                         char inPut, char inIgnoreDataFile = false );
 
 
@@ -421,6 +505,10 @@ int LINEARDB3_open(
     
     inDB->recordBuffer = NULL;
     inDB->maxOverflowDepth = 0;
+#ifdef LINEARDB3_LOOKUP_STATS
+    inDB->fullKeyReadCount = 0;
+    inDB->falseFingerprintMatchCount = 0;
+#endif
 
     inDB->numRecords = 0;
     
@@ -448,13 +536,13 @@ int LINEARDB3_open(
     inDB->keySize = inKeySize;
     inDB->valueSize = inValueSize;
     
-    // first byte in record is present flag
     inDB->recordSizeBytes = getRecordSizeBytes( inKeySize, inValueSize );
     
     inDB->recordBuffer = new uint8_t[ inDB->recordSizeBytes ];
 
 
     recomputeFingerprintMod( inDB );
+    chooseCompactLayout( inDB );
 
     inDB->hashTable = new PageManager;
     inDB->overflowBuckets = new PageManager;
@@ -484,8 +572,10 @@ int LINEARDB3_open(
         
         inDB->lastOp = opWrite;
         
-        initPageManager( inDB->hashTable, inDB->hashTableSizeA );
-        initPageManager( inDB->overflowBuckets, 2 );
+        initPageManager( inDB->hashTable, inDB->hashTableSizeA,
+                         inDB->compactFingerprintBytes );
+        initPageManager( inDB->overflowBuckets, 2,
+                         inDB->compactFingerprintBytes );
         }
     else {
         // read header
@@ -552,11 +642,19 @@ int LINEARDB3_open(
             return 1;
             }
  
-        uint64_t fileSize = ftello( inDB->file );
+        off_t fileEnd = ftello( inDB->file );
+        if( fileEnd < LINEARDB3_HEADER_SIZE ) {
+            return 1;
+            }
+        uint64_t fileSize = fileEnd;
 
 
         uint64_t numRecordsInFile = 
             ( fileSize - LINEARDB3_HEADER_SIZE ) / inDB->recordSizeBytes;
+        if( numRecordsInFile > UINT32_MAX ) {
+            printf( "Too many records for the lineardb3 index in %s\n", inPath );
+            return 1;
+            }
         
         uint64_t expectedSize =
             inDB->recordSizeBytes * numRecordsInFile + LINEARDB3_HEADER_SIZE;
@@ -655,9 +753,12 @@ int LINEARDB3_open(
         
         
         recomputeFingerprintMod( inDB );
+        chooseCompactLayout( inDB );
 
-        initPageManager( inDB->hashTable, inDB->hashTableSizeA );
-        initPageManager( inDB->overflowBuckets, 2 );
+        initPageManager( inDB->hashTable, inDB->hashTableSizeA,
+                         inDB->compactFingerprintBytes );
+        initPageManager( inDB->overflowBuckets, 2,
+                         inDB->compactFingerprintBytes );
 
 
         if( fseeko( inDB->file, LINEARDB3_HEADER_SIZE, SEEK_SET ) ) {
@@ -732,542 +833,220 @@ void LINEARDB3_close( LINEARDB3 *inDB ) {
 
 
 
-inline char keyComp( int inKeySize, const void *inKeyA, const void *inKeyB ) {
-    uint8_t *a = (uint8_t*)inKeyA;
-    uint8_t *b = (uint8_t*)inKeyB;
-    
-    for( int i=0; i<inKeySize; i++ ) {
-        if( a[i] != b[i] ) {
-            return false;
-            }
+struct BucketIterator {
+    unsigned char *nextBucket;
+    int nextRecord;
+    };
+
+
+static void insertIntoBucket( LINEARDB3 *inDB, BucketIterator *inIterator,
+                              uint32_t inFingerprint, uint32_t inFileIndex ) {
+    if( inIterator->nextRecord == RECORDS_PER_BUCKET ) {
+        uint32_t overflowIndex = getFirstEmptyBucketIndex( inDB->overflowBuckets );
+        setBucketOverflowIndex( inIterator->nextBucket, overflowIndex );
+        inIterator->nextBucket = getBucket( inDB->overflowBuckets, overflowIndex );
+        inIterator->nextRecord = 0;
         }
-    return true;
+    setBucketFingerprint( inDB->compactFingerprintBytes, inIterator->nextBucket,
+                          inIterator->nextRecord, inFingerprint );
+    setBucketFileIndex( inIterator->nextBucket, inIterator->nextRecord, inFileIndex );
+    inIterator->nextRecord++;
     }
 
 
-
-
-static uint64_t getBinNumber( LINEARDB3 *inDB, uint32_t inFingerprint );
-
-
-
-typedef struct {
-        FingerprintBucket *nextBucket;
-        int nextRecord;
-    } BucketIterator;
-
-    
-
-
-// Repeated calls to this function will insert a series of records
-// into an empty bucket and any necessary overflow chain buckets
-//
-// Assumes bucket/record pointed to by iterator is empty and at end of
-// chain (assumes this is a fresh series of inserts using an iterator
-// that started with an empty bucket).
-//
-// Updates iterator
-static void insertIntoBucket( LINEARDB3 *inDB,
-                              BucketIterator *inBucketIterator,
-                              uint32_t inFingerprint,
-                              uint32_t inFileIndex ) {
-    
-    if( inBucketIterator->nextRecord == RECORDS_PER_BUCKET ) {
-        inBucketIterator->nextBucket->overflowIndex = 
-            getFirstEmptyBucketIndex( inDB->overflowBuckets );
-        
-        inBucketIterator->nextRecord = 0;
-        inBucketIterator->nextBucket = 
-            getBucket( inDB->overflowBuckets, 
-                       inBucketIterator->nextBucket->overflowIndex );
-        }
-    inBucketIterator->nextBucket->
-        fingerprints[ inBucketIterator->nextRecord ] = inFingerprint;
-    
-    inBucketIterator->nextBucket->
-        fileIndex[ inBucketIterator->nextRecord ] = inFileIndex;
-    
-    inBucketIterator->nextRecord++;
-    }
-
-                                            
-
-
-// uses method described here:
-// https://en.wikipedia.org/wiki/Linear_hashing
-//
-// returns 0 on success, -1 on failure
-//
-// This call may expand the table by more than one cell, until the table
-// is big enough that it's at or below the maxLoad
-static int expandTable( LINEARDB3 *inDB ) {
-    
-    // expand table one cell at a time until we are back at or below maxLoad
-    while( (double)( inDB->numRecords ) /
-           (double)( inDB->hashTableSizeB * RECORDS_PER_BUCKET ) 
-           > inDB->maxLoad ) {
-
-
-        uint32_t oldSplitPoint = 
-            inDB->hashTableSizeB - inDB->hashTableSizeA;
-
-
-        // we only need to redistribute records from this bucket
-        FingerprintBucket *oldBucket =
-            getBucket( inDB->hashTable, oldSplitPoint );
-
-        // add one bucket to end of of table
-        FingerprintBucket *newBucket = addBucket( inDB->hashTable );
-
-        uint32_t oldBucketIndex = oldSplitPoint;
-        uint32_t newBucketIndex = inDB->hashTableSizeB;
-
-        inDB->hashTableSizeB ++;
-
-
+static void expandTable( LINEARDB3 *inDB ) {
+    while( inDB->hashTableSizeB < inDB->fingerprintMod &&
+           inDB->numRecords > (double)inDB->hashTableSizeB *
+           RECORDS_PER_BUCKET * inDB->maxLoad ) {
+        uint32_t splitPoint = inDB->hashTableSizeB - inDB->hashTableSizeA;
+        unsigned char *oldBucket = getBucket( inDB->hashTable, splitPoint );
         BucketIterator oldIter = { oldBucket, 0 };
-        BucketIterator newIter = { newBucket, 0 };
-        
+        BucketIterator newIter = { addBucket( inDB->hashTable ), 0 };
+        inDB->hashTableSizeB++;
 
-        // re-hash all cells at old split point, all the way down any
-        // overflow chain that's there
-        
-        FingerprintBucket *nextOldBucket = oldBucket;
-        
-        while( nextOldBucket != NULL ) {
-            // make a working copy 
-            FingerprintBucket tempBucket;
-            memcpy( &tempBucket, nextOldBucket, sizeof( FingerprintBucket ) );
-            
-            // clear the real bucket to make room for new inserts
-            // this clears the overflow index as well
-            memset( nextOldBucket, 0, sizeof( FingerprintBucket ) );
-            
+        unsigned char *nextBucket = oldBucket;
+        while( nextBucket != NULL ) {
+            unsigned char saved[ fullBucketSizeBytes ];
+            memcpy( saved, nextBucket, inDB->hashTable->bucketSizeBytes );
+            memset( nextBucket, 0, inDB->hashTable->bucketSizeBytes );
 
-            for( int r=0; r<RECORDS_PER_BUCKET; r++ ) {
-                uint32_t fingerprint = tempBucket.fingerprints[ r ];
-                
-                if( fingerprint == 0 ) {
-                    // stop at first empty spot hit
-                    // remaining records empty too
+            for( int record=0; record<RECORDS_PER_BUCKET; record++ ) {
+                uint32_t fileIndex = getBucketFileIndex( saved, record );
+                if( fileIndex == 0 ) {
                     break;
                     }
-                uint32_t fileIndex = tempBucket.fileIndex[ r ];
-                
-                uint64_t newBinNum = getBinNumber( inDB, fingerprint );
-                
-                BucketIterator *insertIterator;
-                
-                if( newBinNum == oldBucketIndex ) {
-                    insertIterator = &oldIter;
-                    }
-                else if( newBinNum == newBucketIndex ) {
-                    insertIterator = &newIter;
-                    }
-                else {
-                    // rehash doesn't hit either bucket?
-                    // should never happen
-                    return -1;
-                    }
-                
-                insertIntoBucket( inDB, insertIterator, 
+                uint32_t fingerprint = getBucketFingerprint(
+                    inDB->compactFingerprintBytes, saved, record );
+                bool moves = inDB->compactFingerprintBytes > 0 ?
+                    ( fingerprint & inDB->compactSplitBit ) != 0 :
+                    ( ( fingerprint / inDB->hashTableSizeA ) & 1 ) != 0;
+                insertIntoBucket( inDB, moves ? &newIter : &oldIter,
                                   fingerprint, fileIndex );
                 }
-            
-            if( tempBucket.overflowIndex != 0 ) {
-                // process next in overflow chain, reinserting those
-                // records next
-                nextOldBucket = getBucket( inDB->overflowBuckets, 
-                                           tempBucket.overflowIndex );
-                // we're going to clear it in next iteration of loop, 
-                // so report it as empty
-                markBucketEmpty( inDB->overflowBuckets,
-                                 tempBucket.overflowIndex );
+
+            uint32_t overflowIndex = getBucketOverflowIndex( saved );
+            if( overflowIndex == 0 ) {
+                break;
                 }
-            else {
-                // end of chain
-                nextOldBucket = NULL;
-                }
+            nextBucket = getBucket( inDB->overflowBuckets, overflowIndex );
+            markBucketEmpty( inDB->overflowBuckets, overflowIndex );
             }
 
-        
-        if( inDB->hashTableSizeB == inDB->hashTableSizeA * 2 ) {
-            // full round of expansion is done.
-            inDB->hashTableSizeA = inDB->hashTableSizeB;            
+        if( inDB->hashTableSizeB == 2 * inDB->hashTableSizeA ) {
+            inDB->hashTableSizeA = inDB->hashTableSizeB;
+            if( inDB->compactFingerprintBytes > 0 ) {
+                inDB->compactSplitBit *= 2;
+                }
             }
         }
-    
+    }
+
+
+static uint32_t getBinNumber( const LINEARDB3 *inDB, const void *inKey,
+                              uint32_t *outFingerprint ) {
+    uint64_t hash = LINEARDB3_hash( inKey, inDB->keySize );
+    uint32_t fingerprint = hash % inDB->fingerprintMod;
+    if( fingerprint == 0 ) {
+        hash = hash == UINT64_MAX ? hash - 1 : hash + 1;
+        fingerprint = hash % inDB->fingerprintMod;
+        }
+
+    uint32_t splitPoint = inDB->hashTableSizeB - inDB->hashTableSizeA;
+    if( inDB->compactFingerprintBytes == 0 ) {
+        *outFingerprint = fingerprint;
+        uint32_t bin = hash % inDB->hashTableSizeA;
+        return bin < splitPoint ? hash % ( 2 * inDB->hashTableSizeA ) : bin;
+        }
+
+    uint32_t base = inDB->compactBaseTableSize;
+    uint32_t quotient = fingerprint / base;
+    uint32_t remainder = fingerprint - quotient * base;
+    uint32_t splitBit = inDB->compactSplitBit;
+    uint32_t bin = remainder + ( quotient & ( splitBit - 1 ) ) * base;
+    *outFingerprint = quotient;
+    if( bin < splitPoint && ( quotient & splitBit ) != 0 ) {
+        bin += inDB->hashTableSizeA;
+        }
+    return bin;
+    }
+
+
+static uint64_t recordPosition( const LINEARDB3 *inDB, uint32_t inRecordIndex ) {
+    return LINEARDB3_HEADER_SIZE + (uint64_t)inRecordIndex * inDB->recordSizeBytes;
+    }
+
+
+static int appendRecord( LINEARDB3 *inDB, const void *inKey, const void *inValue,
+                         char inIndexOnly ) {
+    if( inDB->numRecords == UINT32_MAX ) {
+        return -1;
+        }
+    if( inIndexOnly ) {
+        return 0;
+        }
+    off_t position = recordPosition( inDB, inDB->numRecords );
+    if( inDB->lastOp == opRead || ftello( inDB->file ) != position ) {
+        if( fseeko( inDB->file, 0, SEEK_END ) || ftello( inDB->file ) != position ) {
+            return -1;
+            }
+        }
+    inDB->lastOp = opWrite;
+    if( fwrite( inKey, inDB->keySize, 1, inDB->file ) != 1 ||
+        fwrite( inValue, inDB->valueSize, 1, inDB->file ) != 1 ) {
+        return -1;
+        }
     return 0;
     }
 
 
-
-
-static uint64_t getBinNumberFromHash( LINEARDB3 *inDB, uint64_t inHashVal ) {
-
-    uint64_t binNumberA = inHashVal % (uint64_t)( inDB->hashTableSizeA );
-    
-    uint64_t binNumberB = binNumberA;
-    
-
-
-    unsigned int splitPoint = inDB->hashTableSizeB - inDB->hashTableSizeA;
-    
-    
-    if( binNumberA < splitPoint ) {
-        // points before split can be mod'ed with double base table size
-
-        // binNumberB will always fit in hashTableSizeB, the expanded table
-        binNumberB = inHashVal % (uint64_t)( inDB->hashTableSizeA * 2 );
+static int useCandidate( LINEARDB3 *inDB, const void *inKey, void *inOutValue,
+                         char inPut, uint32_t inFileIndex ) {
+    off_t position = recordPosition( inDB, inFileIndex - 1 );
+    if( inDB->lastOp == opWrite || ftello( inDB->file ) != position ) {
+        if( fseeko( inDB->file, position, SEEK_SET ) ) {
+            return -1;
+            }
         }
-    return binNumberB;
+#ifdef LINEARDB3_LOOKUP_STATS
+    inDB->fullKeyReadCount++;
+#endif
+    inDB->lastOp = opRead;
+    if( fread( inDB->recordBuffer, inDB->keySize, 1, inDB->file ) != 1 ) {
+        return -1;
+        }
+    if( memcmp( inDB->recordBuffer, inKey, inDB->keySize ) != 0 ) {
+#ifdef LINEARDB3_LOOKUP_STATS
+        inDB->falseFingerprintMatchCount++;
+#endif
+        return 2;
+        }
+    if( inPut ) {
+        if( fseeko( inDB->file, 0, SEEK_CUR ) ) {
+            return -1;
+            }
+        inDB->lastOp = opWrite;
+        return fwrite( inOutValue, inDB->valueSize, 1, inDB->file ) == 1 ? 0 : -1;
+        }
+    return fread( inOutValue, inDB->valueSize, 1, inDB->file ) == 1 ? 0 : -1;
     }
 
 
-
-static uint64_t getBinNumber( LINEARDB3 *inDB, uint32_t inFingerprint ) {
-    // fingerprint is such that it will always land in the same bin as
-    // full hash val
-    return getBinNumberFromHash( inDB, inFingerprint );
-    }
-
-
-
-static uint64_t getBinNumber( LINEARDB3 *inDB, const void *inKey,
-                              uint32_t *outFingerprint ) {
-    
-    uint64_t hashVal = LINEARDB3_hash( inKey, inDB->keySize );
-
-    *outFingerprint = hashVal % inDB->fingerprintMod;
-
-
-
-    if( *outFingerprint == 0 ) {
-        // forbid straight 0 as fingerprint value
-        // we use 0-fingerprints as not-present flags
-        // for the rare values that land on 0, we need to make sure
-        // main hash changes along with fingerprint
-        
-        if( hashVal < UINT64_MAX ) {
-            hashVal++;
-            }
-        else {
-            hashVal--;
-            }
-        
-        *outFingerprint = hashVal % inDB->fingerprintMod;
-        }
-    
-    
-    return getBinNumberFromHash( inDB, hashVal );
-    }
-
-
-
-
-// Consider getting/putting from inBucket at inRecIndex
-//
-// returns 0 if handled and done
-// returns -1 on error
-// returns 1 if guaranteed not found
-// returns 2 if bucket full and not found 
-static int LINEARDB3_considerFingerprintBucket( LINEARDB3 *inDB, 
-                                                const void *inKey, 
-                                                void *inOutValue,
-                                                uint32_t inFingerprint,
-                                                char inPut, 
-                                                char inIgnoreDataFile,
-                                                FingerprintBucket *inBucket,
-                                                int inRecIndex ) {       
-    int i = inRecIndex;
-    
-    uint32_t binFP = inBucket->fingerprints[ i ];
-        
-    char emptyRec = false;
-        
-    if( binFP == 0 ) {
-        emptyRec = true;
-            
-        if( inPut ) {
-            // set fingerprint and file pos for insert
-            binFP = inFingerprint;
-            inBucket->fingerprints[ i ] = inFingerprint;
-                
-            // will go at end of file
-            inBucket->fileIndex[ i ] = inDB->numRecords;
-                
-
-            inDB->numRecords++;
-
-            if( inIgnoreDataFile ) {
-                // finished non-file insert
-                return 0;
-                }
-            }
-        else {
-            return 1;
-            }
-        }
-        
-    if( binFP == inFingerprint ) {
-        // hit
-
-        if( inIgnoreDataFile ) {
-            // treat any fingerprint match as a collision
-            // assume all unique data if we're ignoring the data file
-            return 2;
-            }
-            
-        uint64_t filePosRec = 
-            LINEARDB3_HEADER_SIZE +
-            (uint64_t)inBucket->fileIndex[ i ] *
-            (uint64_t)inDB->recordSizeBytes;
-            
-        if( !emptyRec ) {
-            
-            // read key to make sure it actually matches
-            
-            // never seek unless we have to
-            if( inDB->lastOp == opWrite || 
-                ftello( inDB->file ) != (off_t)filePosRec ) {
-
-                if( fseeko( inDB->file, filePosRec, SEEK_SET ) ) {
-                    return -1;
-                    }
-                }
-            
-            int numRead = fread( inDB->recordBuffer, inDB->keySize, 1,
-                                 inDB->file );
-            inDB->lastOp = opRead;
-    
-            if( numRead != 1 ) {
-                return -1;
-                }
-            if( ! keyComp( inDB->keySize, inDB->recordBuffer, inKey ) ) {
-                // false match on non-empty rec because of fingerprint
-                // collision
-                return 2;
-                }
-            }
-
-            
-        if( inPut ) {
-            if( emptyRec ) {
-
-                // don't seek unless we have to
-                // if we're doing a series of fresh inserts,
-                // the file pos is already waiting at the end of the file
-                // for us
-                if( inDB->lastOp == opRead ||
-                    ftello( inDB->file ) != (off_t)filePosRec ) {
-                    
-                    // no seeking done yet
-                    // go to end of file
-                    if( fseeko( inDB->file, 0, SEEK_END ) ) {
-                        return -1;
-                        }
-                    // make sure it matches where we've documented that
-                    // the record should go
-                    if( ftello( inDB->file ) != (off_t)filePosRec ) {
-                        return -1;
-                        }
-                    }
-                
-
-                
-                int numWritten = 
-                    fwrite( inKey, inDB->keySize, 1, inDB->file );
-                inDB->lastOp = opWrite;
-                
-                if( numWritten != 1 ) {
-                    return -1;
-                    }
-                }
-                
-            // else already seeked and read key of non-empty record
-            // ready to write value
-
-            // still need to seek here after reading before writing
-            // according to fopen docs
-            fseeko( inDB->file, 0, SEEK_CUR );
-            
-            int numWritten = fwrite( inOutValue, inDB->valueSize, 1, 
-                                     inDB->file );
-            inDB->lastOp = opWrite;
-    
-            if( numWritten != 1 ) {
-                return -1;
-                }
-            
-            // successful put    
-            return 0;
-            }
-        else {
-            // we don't need to seek here
-            // we know (!emptyRec), so we already seeked and
-            // read the key above
-            // ready to read value now
-                
-            int numRead = fread( inOutValue, inDB->valueSize, 1, 
-                                 inDB->file );
-            inDB->lastOp = opRead;
-            
-            if( numRead != 1 ) {
-                return -1;
-                }
-            return 0;
-            }
-        }
-    
-    // rec full but didn't match
-    return 2;
-    }
-
-
-
-
-
-int LINEARDB3_getOrPut( LINEARDB3 *inDB, const void *inKey, void *inOutValue,
-                        char inPut, char inIgnoreDataFile ) {
-
+static int LINEARDB3_getOrPut( LINEARDB3 *inDB, const void *inKey, void *inOutValue,
+                              char inPut, char inIndexOnly ) {
     uint32_t fingerprint;
+    uint32_t bin = getBinNumber( inDB, inKey, &fingerprint );
+    unsigned char *bucket = getBucket( inDB->hashTable, bin );
+    unsigned int depth = 0;
+    uint8_t compactBytes = inDB->compactFingerprintBytes;
 
-    uint64_t binNumber = getBinNumber( inDB, inKey, &fingerprint );
-
-    
-    unsigned int overflowDepth = 0;
-
-    FingerprintBucket *thisBucket = getBucket( inDB->hashTable, binNumber );
-
-
-    char skipToOverflow = false;
-
-    if( inPut && inIgnoreDataFile ) {
-        skipToOverflow = true;
-        }
-    
-    if( !skipToOverflow || thisBucket->overflowIndex == 0 )
-    for( int i=0; i<RECORDS_PER_BUCKET; i++ ) {
-
-        int result = LINEARDB3_considerFingerprintBucket(
-            inDB, inKey, inOutValue,
-            fingerprint,
-            inPut, inIgnoreDataFile,
-            thisBucket, 
-            i );
-        
-        if( result < 2 ) {
-            return result;
-            }
-        // 2 means record didn't match, keep going
-        }
-
-    
-    uint32_t thisBucketIndex = 0;
-    
-    while( thisBucket->overflowIndex > 0 ) {
-        // consider overflow
-        overflowDepth++;
-
-        if( overflowDepth > inDB->maxOverflowDepth ) {
-            inDB->maxOverflowDepth = overflowDepth;
-            }
-        
-        
-        thisBucketIndex = thisBucket->overflowIndex;
-        
-        thisBucket = getBucket( inDB->overflowBuckets, thisBucketIndex );
-
-        if( !skipToOverflow || thisBucket->overflowIndex == 0 )
-        for( int i=0; i<RECORDS_PER_BUCKET; i++ ) {
-
-            int result = LINEARDB3_considerFingerprintBucket(
-                inDB, inKey, inOutValue,
-                fingerprint,
-                inPut, inIgnoreDataFile,
-                thisBucket, 
-                i );
-        
-            if( result < 2 ) {
-                return result;
-                }
-            // 2 means record didn't match, keep going
-            }
-        }
-
-    
-    if( inPut && 
-        thisBucket->overflowIndex == 0 ) {
-            
-        // reached end of overflow chain without finding place to put value
-        
-        // need to make a new overflow bucket
-
-        overflowDepth++;
-
-        if( overflowDepth > inDB->maxOverflowDepth ) {
-            inDB->maxOverflowDepth = overflowDepth;
-            }
-        
-
-        thisBucket->overflowIndex = 
-            getFirstEmptyBucketIndex( inDB->overflowBuckets );
-
-        FingerprintBucket *newBucket = getBucket( inDB->overflowBuckets,
-                                                  thisBucket->overflowIndex );
-        newBucket->fingerprints[0] = fingerprint;
-
-        // will go at end of file
-        newBucket->fileIndex[0] = inDB->numRecords;
-        
-        
-        inDB->numRecords++;
-        
-        if( ! inIgnoreDataFile ) {
-
-            uint64_t filePosRec = 
-                LINEARDB3_HEADER_SIZE +
-                (uint64_t)newBucket->fileIndex[0] *
-                (uint64_t)inDB->recordSizeBytes;
-
-            // don't seek unless we have to
-            if( inDB->lastOp == opRead ||
-                ftello( inDB->file ) != (off_t)filePosRec ) {
-            
-                // go to end of file
-                if( fseeko( inDB->file, 0, SEEK_END ) ) {
-                    return -1;
+    while( true ) {
+        uint32_t overflowIndex = getBucketOverflowIndex( bucket );
+        if( !inIndexOnly || overflowIndex == 0 ) {
+            for( int record=0; record<RECORDS_PER_BUCKET; record++ ) {
+                uint32_t fileIndex = getBucketFileIndex( bucket, record );
+                if( fileIndex == 0 ) {
+                    if( !inPut ) {
+                        return 1;
+                        }
+                    if( appendRecord( inDB, inKey, inOutValue, inIndexOnly ) != 0 ) {
+                        return -1;
+                        }
+                    setBucketFingerprint( compactBytes, bucket, record, fingerprint );
+                    setBucketFileIndex( bucket, record, ++inDB->numRecords );
+                    return 0;
                     }
-            
-                // make sure it matches where we've documented that
-                // the record should go
-                if( ftello( inDB->file ) != (off_t)filePosRec ) {
-                    return -1;
+                if( !inIndexOnly &&
+                    getBucketFingerprint( compactBytes, bucket, record ) == fingerprint ) {
+                    int result = useCandidate( inDB, inKey, inOutValue, inPut, fileIndex );
+                    if( result != 2 ) {
+                        return result;
+                        }
                     }
                 }
-            
-                
-            int numWritten = fwrite( inKey, inDB->keySize, 1, inDB->file );
-            inDB->lastOp = opWrite;
-
-            numWritten += fwrite( inOutValue, inDB->valueSize, 1, inDB->file );
-                
-            if( numWritten != 2 ) {
-                return -1;
-                }
-            return 0;
             }
-        
-
-        return 0;
+        if( overflowIndex == 0 ) {
+            break;
+            }
+        bucket = getBucket( inDB->overflowBuckets, overflowIndex );
+        depth++;
+        if( depth > inDB->maxOverflowDepth ) {
+            inDB->maxOverflowDepth = depth;
+            }
         }
 
-
-
-    // not found
-    return 1;
+    if( !inPut ) {
+        return 1;
+        }
+    if( appendRecord( inDB, inKey, inOutValue, inIndexOnly ) != 0 ) {
+        return -1;
+        }
+    BucketIterator insertion = { bucket, RECORDS_PER_BUCKET };
+    insertIntoBucket( inDB, &insertion, fingerprint, ++inDB->numRecords );
+    if( depth + 1 > inDB->maxOverflowDepth ) {
+        inDB->maxOverflowDepth = depth + 1;
+        }
+    return 0;
     }
-
 
 
 int LINEARDB3_get( LINEARDB3 *inDB, const void *inKey, void *outValue ) {
@@ -1280,14 +1059,9 @@ int LINEARDB3_put( LINEARDB3 *inDB, const void *inKey, const void *inValue ) {
     int result = LINEARDB3_getOrPut( inDB, inKey, (void *)inValue, 
                                      true, false );
 
-    if( result == -1 ) {
-        return result;
-        }
-
-    if( inDB->numRecords > 
-        ( inDB->hashTableSizeB * RECORDS_PER_BUCKET ) * inDB->maxLoad ) {
-        
-        result = expandTable( inDB );
+    if( result == 0 && inDB->numRecords > (double)inDB->hashTableSizeB *
+        RECORDS_PER_BUCKET * inDB->maxLoad ) {
+        expandTable( inDB );
         }
     return result;
     }

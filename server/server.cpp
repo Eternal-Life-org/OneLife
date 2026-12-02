@@ -64,6 +64,7 @@
 #include "fitnessScore.h"
 #include "arcReport.h"
 #include "curseDB.h"
+#include "lineardb3.h"
 #include "cravings.h"
 
 
@@ -13590,7 +13591,12 @@ int main() {
     initLineageLog();
     
     initLineageLimit();
-    
+
+    const bool compactDBIndex =
+        SettingsManager::getIntSetting( "compactDBIndex", 1 ) != 0;
+    LINEARDB3_setCompactIndex( compactDBIndex );
+    AppLog::infoF( "Compact DB index enabled: %d", compactDBIndex );
+
     initCurseDB();
     
 

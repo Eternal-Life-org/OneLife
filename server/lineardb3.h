@@ -19,25 +19,16 @@ typedef struct {
         // or 0 if no overflow (0 overflow bucket never used)
         uint32_t overflowIndex;
 
-        // record number in the data file
+        // One-based record number in the data file; 0 is empty.
         uint32_t fileIndex[ LINEARDB3_RECORDS_PER_BUCKET ];
 
-        // fingerprint mini-hash, mod the largest possible table size
-        // in the 32-bit space.  We can mod this with our current table
-        // size to find the current bin number (rehashing without
-        // actually rehashing the full key)
+        // full in-memory fingerprint used by the legacy layout
         uint32_t fingerprints[ LINEARDB3_RECORDS_PER_BUCKET ];
     } LINEARDB3_FingerprintBucket;
 
 
 
 #define LINEARDB3_BUCKETS_PER_PAGE 4096
-
-typedef struct {
-        LINEARDB3_FingerprintBucket buckets[ LINEARDB3_BUCKETS_PER_PAGE ];
-    } LINEARDB3_BucketPage;
-
-
 
 typedef struct {
         uint32_t numBuckets;
@@ -48,9 +39,12 @@ typedef struct {
         // number of slots in pages pointer array
         // beyond numPages, there are NULL pointers
         uint32_t pageAreaSize;
-        LINEARDB3_BucketPage **pages;
+        unsigned char **pages;
 
         uint32_t firstEmptyBucket;
+
+        // Bytes occupied by one bucket in this page manager.
+        uint32_t bucketSizeBytes;
 
     } LINEARDB3_PageManager;
     
@@ -98,6 +92,16 @@ typedef struct {
 
         unsigned int maxOverflowDepth;
 
+#ifdef LINEARDB3_LOOKUP_STATS
+        uint64_t fullKeyReadCount;
+        uint64_t falseFingerprintMatchCount;
+#endif
+
+        // Shared by both page managers.  Zero selects full fingerprints.
+        uint8_t compactFingerprintBytes;
+        uint32_t compactBaseTableSize;
+        uint32_t compactSplitBit;
+
 
         
         // sized to hashTableSizeB buckets
@@ -136,6 +140,16 @@ typedef struct {
  * a differen maxLoad before re-opening the file.
  */
 void LINEARDB3_setMaxLoad( double inMaxLoad );
+
+
+/**
+ * Set the in-memory index layout for all subsequent opens.
+ *
+ * Non-zero allows a lossless compact layout (one or two bytes per stored
+ * fingerprint when it fits, otherwise the legacy layout).  Zero always
+ * keeps the legacy layout.  This setting does not change the Ld2 file.
+ */
+void LINEARDB3_setCompactIndex( char inCompactIndex );
 
 
 
