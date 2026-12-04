@@ -24,6 +24,7 @@ CUSTOM_LINUX_LINK_FLAGS =
 
 LAYER_SOURCE = \
 server.cpp \
+serverPerformanceProbe.cpp \
 map.cpp \
 dbShrink.cpp \
 ../gameSource/transitionBank.cpp \

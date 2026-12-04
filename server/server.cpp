@@ -66,6 +66,7 @@
 #include "curseDB.h"
 #include "lineardb3.h"
 #include "cravings.h"
+#include "serverPerformanceProbe.h"
 
 
 #include "minorGems/util/random/JenkinsRandomSource.h"
@@ -2310,6 +2311,31 @@ typedef struct ClientMessage {
     } ClientMessage;
 
 
+static ServerPerformanceProbe::MessageCategory getPerformanceMessageCategory(
+    messageType inType ) {
+    switch( inType ) {
+        case MOVE:
+            return ServerPerformanceProbe::MESSAGE_MOVE;
+        case USE:
+            return ServerPerformanceProbe::MESSAGE_USE;
+        case DROP:
+            return ServerPerformanceProbe::MESSAGE_DROP;
+        case SELF:
+            return ServerPerformanceProbe::MESSAGE_SELF;
+        case MAP:
+            return ServerPerformanceProbe::MESSAGE_MAP;
+        case SAY:
+            return ServerPerformanceProbe::MESSAGE_SAY;
+        case JUMP:
+            return ServerPerformanceProbe::MESSAGE_JUMP;
+        case UNKNOWN:
+            return ServerPerformanceProbe::MESSAGE_UNKNOWN;
+        default:
+            return ServerPerformanceProbe::MESSAGE_OTHER;
+        }
+    }
+
+
 static int pathDeltaMax = 16;
 
 
@@ -4468,6 +4494,8 @@ static int sendPlayerData( LiveObject *player, unsigned char *data, int size,
     if( size == 0 ) return 0;
     if( size < 0 || data == NULL || !player->connected || player->sock == NULL ) return -1;
     ServerSendBuffer &output = player->outgoing;
+    ServerPerformanceProbe::Scope enqueueProbe(
+        serverPerformanceProbe, ServerPerformanceProbe::NETWORK_ENQUEUE );
     double now = Time::getCurrentTime();
     output.setMessageContext( data, size, function, line );
     if( !output.socketPrepared ) {
@@ -4476,7 +4504,16 @@ static int sendPlayerData( LiveObject *player, unsigned char *data, int size,
         }
     if( output.enqueue( data, size, now, networkOutput.sendInterval,
                         networkOutput.maxBytes, networkOutput.maxTotalBytes ) ) {
+        if( serverPerformanceProbe != NULL ) {
+            serverPerformanceProbe->recordNetworkEnqueueBytes( size );
+            serverPerformanceProbe->recordNetworkPendingBytes(
+                output.pending() );
+            }
         return size;
+        }
+    if( serverPerformanceProbe != NULL ) {
+        serverPerformanceProbe->recordNetworkEnqueueBytes( size );
+        serverPerformanceProbe->recordNetworkPendingBytes( output.pending() );
         }
     logNetworkWriteFailure( player, output.failure );
     return -1;
@@ -4485,6 +4522,8 @@ static int sendPlayerData( LiveObject *player, unsigned char *data, int size,
 static void stepPlayerOutput( LiveObject *player, double now ) {
     if( !player->connected || player->sock == NULL ) return;
     ServerSendBuffer &output = player->outgoing;
+    ServerPerformanceProbe::Scope drainProbe(
+        serverPerformanceProbe, ServerPerformanceProbe::NETWORK_DRAIN );
     if( !output.drain( now, networkOutput.sendInterval, networkOutput.maxAge, 65536,
                       [player]( const unsigned char *data, int size ) {
                           return ServerSocketWriter::send( player->sock, data, size );
@@ -4493,6 +4532,9 @@ static void stepPlayerOutput( LiveObject *player, double now ) {
         logNetworkWriteFailure( player, reason );
         setPlayerDisconnected( player, reason, __func__, __LINE__ );
         return;
+        }
+    if( serverPerformanceProbe != NULL ) {
+        serverPerformanceProbe->recordNetworkPendingBytes( output.pending() );
         }
     }
 
@@ -4728,6 +4770,9 @@ int sendMapChunkMessage( LiveObject *inO,
         // they reconnect later
         return 1;
         }
+
+    ServerPerformanceProbe::Scope chunkSendProbe(
+        serverPerformanceProbe, ServerPerformanceProbe::MAP_CHUNK_SEND );
     
     int messageLength = 0;
 
@@ -13394,6 +13439,8 @@ int main() {
     AppLog::setLoggingLevel( logLevel );
     AppLog::printAllMessages( true );
 
+    ServerPerformanceProbe performanceProbe;
+
     printf( "\n" );
     AppLog::info( "Server starting up" );
     initNetworkOutputSettings();
@@ -13764,6 +13811,11 @@ int main() {
     while( !quit ) {
 
         double curStepTime = Time::getCurrentTime();
+        ServerPerformanceProbe::Timer loopProbe;
+        if( performanceProbe.beginLoop( curStepTime ) ) {
+            serverPerformanceProbe = &performanceProbe;
+            loopProbe = performanceProbe.start( ServerPerformanceProbe::LOOP );
+            }
         
         // flush past players hourly
         if( curStepTime - lastPastPlayerFlushTime > 3600 ) {
@@ -13898,24 +13950,75 @@ int main() {
 
         if( periodicStepThisStep ) {
             
-            apocalypseStep();
-            monumentStep();
+            {
+                ServerPerformanceProbe::Scope probe(
+                    serverPerformanceProbe,
+                    ServerPerformanceProbe::APOCALYPSE );
+                apocalypseStep();
+                }
+            {
+                ServerPerformanceProbe::Scope probe(
+                    serverPerformanceProbe,
+                    ServerPerformanceProbe::MONUMENT );
+                monumentStep();
+                }
             
             //checkBackup();
 
-            stepFoodLog();
-            stepFailureLog();
-            
-            stepPlayerStats();
-            stepLineageLog();
-            stepCurseServerRequests();
-            
-            stepLifeTokens();
-            stepFitnessScore();
-            
-            stepMapLongTermCulling( players.size() );
-            
-            stepArcReport();
+            {
+                ServerPerformanceProbe::Scope probe(
+                    serverPerformanceProbe,
+                    ServerPerformanceProbe::FOOD_LOG );
+                stepFoodLog();
+                }
+            {
+                ServerPerformanceProbe::Scope probe(
+                    serverPerformanceProbe,
+                    ServerPerformanceProbe::FAILURE_LOG );
+                stepFailureLog();
+                }
+            {
+                ServerPerformanceProbe::Scope probe(
+                    serverPerformanceProbe,
+                    ServerPerformanceProbe::PLAYER_STATS );
+                stepPlayerStats();
+                }
+            {
+                ServerPerformanceProbe::Scope probe(
+                    serverPerformanceProbe,
+                    ServerPerformanceProbe::LINEAGE_LOG );
+                stepLineageLog();
+                }
+            {
+                ServerPerformanceProbe::Scope probe(
+                    serverPerformanceProbe,
+                    ServerPerformanceProbe::CURSE_REQUESTS );
+                stepCurseServerRequests();
+                }
+            {
+                ServerPerformanceProbe::Scope probe(
+                    serverPerformanceProbe,
+                    ServerPerformanceProbe::LIFE_TOKENS );
+                stepLifeTokens();
+                }
+            {
+                ServerPerformanceProbe::Scope probe(
+                    serverPerformanceProbe,
+                    ServerPerformanceProbe::FITNESS_SCORE );
+                stepFitnessScore();
+                }
+            {
+                ServerPerformanceProbe::Scope probe(
+                    serverPerformanceProbe,
+                    ServerPerformanceProbe::MAP_CULLING );
+                stepMapLongTermCulling( players.size() );
+                }
+            {
+                ServerPerformanceProbe::Scope probe(
+                    serverPerformanceProbe,
+                    ServerPerformanceProbe::ARC_REPORT );
+                stepArcReport();
+                }
             
             int arcMilestone = getArcYearsToReport( secondsPerYear, 100 );
 
@@ -13996,6 +14099,11 @@ int main() {
         
         int numLive = players.size();
 
+        if( serverPerformanceProbe != NULL ) {
+            performanceProbe.recordPlayers( numLive,
+                                            newConnections.size(),
+                                            tutorialLoadingPlayers.size() );
+            }
 
 
         if( shouldRunObjectSurvey() ) {
@@ -14011,12 +14119,25 @@ int main() {
                 livePlayerPos.push_back( getPlayerPos( nextPlayer ) );
                 }
 
+            ServerPerformanceProbe::Scope probe(
+                serverPerformanceProbe,
+                ServerPerformanceProbe::OBJECT_SURVEY );
             startObjectSurvey( &livePlayerPos );
             }
         
-        stepObjectSurvey();
+        {
+            ServerPerformanceProbe::Scope probe(
+                serverPerformanceProbe,
+                ServerPerformanceProbe::OBJECT_SURVEY );
+            stepObjectSurvey();
+            }
         
-        stepLanguage();
+        {
+            ServerPerformanceProbe::Scope probe(
+                serverPerformanceProbe,
+                ServerPerformanceProbe::LANGUAGE );
+            stepLanguage();
+            }
 
         
         double secPerYear = 1.0 / getAgeRate();
@@ -14213,7 +14334,11 @@ int main() {
         pollTimeout = networkOutputPollTimeout( pollTimeout );
         // Round positive sub-ms deadlines up instead of spinning on wait(0).
         int pollTimeoutMS = (int)ceil( pollTimeout * 1000 );
-        readySock = sockPoll.wait( pollTimeoutMS );
+        {
+            ServerPerformanceProbe::Scope probe(
+                serverPerformanceProbe, ServerPerformanceProbe::POLL_WAIT );
+            readySock = sockPoll.wait( pollTimeoutMS );
+            }
         
         
         
@@ -15835,6 +15960,9 @@ int main() {
             
             
             if( curLookTime - nextPlayer->lastRegionLookTime > 5 ) {
+                ServerPerformanceProbe::Scope probe(
+                    serverPerformanceProbe,
+                    ServerPerformanceProbe::REGION_SCAN );
                 lookAtRegion( nextPlayer->xd - 8, nextPlayer->yd - 7,
                               nextPlayer->xd + 8, nextPlayer->yd + 7 );
                 nextPlayer->lastRegionLookTime = curLookTime;
@@ -15852,6 +15980,9 @@ int main() {
                 }
                 
                 if( !equal( playerPos, nextPlayer->lastWrittenObjectScanPos ) ) {
+                    ServerPerformanceProbe::Scope probe(
+                        serverPerformanceProbe,
+                        ServerPerformanceProbe::WRITTEN_SCAN );
                     
                     nextPlayer->lastWrittenObjectScanPos = playerPos;
                     nextPlayer->lastWrittenObjectScanTime = curLookTime;
@@ -15908,10 +16039,22 @@ int main() {
             if( message != NULL ) {
                 someClientMessageReceived = true;
                 
-                AppLog::infoF( "Got client message from %d: %s",
-                              nextPlayer->id, message );
+                {
+                    ServerPerformanceProbe::Scope probe(
+                        serverPerformanceProbe,
+                        ServerPerformanceProbe::MESSAGE_LOG );
+                    AppLog::infoF( "Got client message from %d: %s",
+                                   nextPlayer->id, message );
+                    }
                 
+                ServerPerformanceProbe::Timer messageParseProbe =
+                    serverPerformanceProbe == NULL ?
+                    ServerPerformanceProbe::Timer() :
+                    performanceProbe.start( ServerPerformanceProbe::MESSAGE_PARSE );
                 ClientMessage m = parseMessage( nextPlayer, message );
+                if( messageParseProbe.startMicros != 0 ) {
+                    performanceProbe.finish( messageParseProbe );
+                    }
                 
                 delete [] message;
                 
@@ -15937,6 +16080,10 @@ int main() {
                 //Thread::staticSleep( 
                 //    testRandSource.getRandomBoundedInt( 0, 450 ) );
                 
+                ServerPerformanceProbe::Scope messageActionProbe(
+                    serverPerformanceProbe,
+                    ServerPerformanceProbe::MESSAGE_ACTION );
+
                 // GOTO below jumps here if we need to reparse the message
                 // as a different type
                 RESTART_MESSAGE_ACTION:
@@ -21435,6 +21582,10 @@ int main() {
                 if( m.bugText != NULL ) {
                     delete [] m.bugText;
                     }
+                if( serverPerformanceProbe != NULL ) {
+                    performanceProbe.recordMessage(
+                        getPerformanceMessageCategory( m.type ) );
+                    }
                 }
             }
             
@@ -23174,6 +23325,8 @@ int main() {
             
             
             // recompute heat map here for next players in line
+            ServerPerformanceProbe::Scope heatProbe(
+                serverPerformanceProbe, ServerPerformanceProbe::HEAT_MAP );
             int r = 0;
             for( r=lastPlayerIndexHeatRecomputed+1; 
                  r < lastPlayerIndexHeatRecomputed + 1 + 
@@ -23182,6 +23335,10 @@ int main() {
                      r < players.size(); r++ ) {
                 
                 recomputeHeatMap( players.getElement( r ) );
+                }
+            if( serverPerformanceProbe != NULL ) {
+                performanceProbe.recordHeatPlayers(
+                    r - ( lastPlayerIndexHeatRecomputed + 1 ) );
                 }
             
             lastPlayerIndexHeatRecomputed = r - 1;
@@ -25951,6 +26108,11 @@ int main() {
                               " mode, auto-quitting." );
                 quit = true;
                 }
+            }
+
+        if( serverPerformanceProbe != NULL ) {
+            performanceProbe.finishLoop( loopProbe, Time::getCurrentTime() );
+            serverPerformanceProbe = NULL;
             }
         }
     

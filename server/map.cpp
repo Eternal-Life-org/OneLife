@@ -1,4 +1,5 @@
 #include "map.h"
+#include "serverPerformanceProbe.h"
 #include "HashTable.h"
 #include "monument.h"
 #include "arcReport.h"
@@ -6748,6 +6749,10 @@ unsigned char *getChunkMessage( int inStartX, int inStartY,
                                 int inWidth, int inHeight,
                                 GridPos inRelativeToPos,
                                 int *outMessageLength ) {
+
+    ServerPerformanceProbe::Scope buildProbe(
+        serverPerformanceProbe,
+        ServerPerformanceProbe::MAP_CHUNK_BUILD );
    
     int chunkCells = inWidth * inHeight;
    
@@ -6928,9 +6933,15 @@ unsigned char *getChunkMessage( int inStartX, int inStartY,
     unsigned char *chunkData = chunkDataBuffer.getElementArray();
    
     int compressedSize;
-    unsigned char *compressedChunkData =
-        zipCompress( chunkData, chunkDataBuffer.size(),
-                     &compressedSize );
+    unsigned char *compressedChunkData;
+    {
+        ServerPerformanceProbe::Scope compressProbe(
+            serverPerformanceProbe,
+            ServerPerformanceProbe::MAP_CHUNK_COMPRESS );
+        compressedChunkData =
+            zipCompress( chunkData, chunkDataBuffer.size(),
+                         &compressedSize );
+        }
  
  
  
@@ -6954,6 +6965,10 @@ unsigned char *getChunkMessage( int inStartX, int inStartY,
  
    
     *outMessageLength = buffer.size();
+    if( serverPerformanceProbe != NULL ) {
+        serverPerformanceProbe->recordMapChunkCells( chunkCells );
+        serverPerformanceProbe->recordMapChunkBytes( *outMessageLength );
+        }
     return buffer.getElementArray();
     }
  
